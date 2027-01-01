@@ -1,5 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 using MyCRM.Models;
 using MyCRM.ViewModels;
 using System.Net;
@@ -12,12 +14,21 @@ namespace MyCRM.Controllers
         private readonly SignInManager<Users> _signInManager;
         private readonly UserManager<Users> _userManager;
         private readonly IEmailSender _emailSender;
+        private readonly IConfiguration _configuration;
+        private readonly ILogger<AccountController> _logger;
 
-        public AccountController(SignInManager<Users> signInManager, UserManager<Users> userManager, IEmailSender emailSender)
+        public AccountController(
+            SignInManager<Users> signInManager,
+            UserManager<Users> userManager,
+            IEmailSender emailSender,
+            IConfiguration configuration,
+            ILogger<AccountController> logger)
         {
             _signInManager = signInManager;
             _userManager = userManager;
             _emailSender = emailSender;
+            _configuration = configuration;
+            _logger = logger;
         }
 
         [HttpGet]
@@ -80,32 +91,51 @@ namespace MyCRM.Controllers
             if (!ModelState.IsValid)
                 return View(model);
 
-            //New user
             var user = new Users
             {
                 UserName = model.Email,
                 Email = model.Email,
                 FullName = model.Name
-                //For security reasons, the password is not stored here (UserManager!!)
             };
 
-            var result = await _userManager.CreateAsync(user, model.Password);
-
-            if (result.Succeeded)
+            IdentityResult result;
+            try
             {
-                await TrySendConfirmationEmailAsync(user, "Thank you for registering. Please confirm your account by");
-
-                TempData["SuccessMessage"] = "Registration successful. Please check your email to confirm your account.";
-                return RedirectToAction("Login");
+                result = await _userManager.CreateAsync(user, model.Password);
+            }
+            catch (DbUpdateException ex) when (ex.InnerException is SqlException { Number: 2601 or 2627 })
+            {
+                // The username is the email address. Its unique index handles concurrent registrations.
+                ModelState.AddModelError(nameof(model.Email), "An account with this email already exists.");
+                return View(model);
             }
 
-            //If registration fails, add model error
-            foreach (var error in result.Errors)
+            if (!result.Succeeded)
             {
-                ModelState.AddModelError(string.Empty, "Something went wrong");//error.Description);
+                foreach (var error in result.Errors)
+                {
+                    if (error.Code is nameof(IdentityErrorDescriber.DuplicateEmail) or nameof(IdentityErrorDescriber.DuplicateUserName))
+                    {
+                        ModelState.AddModelError(nameof(model.Email), "An account with this email already exists.");
+                        break;
+                    }
+
+                    ModelState.AddModelError(string.Empty, error.Description);
+                }
+
+                return View(model);
             }
 
-            return View(model);
+            if (await TrySendConfirmationEmailAsync(user))
+            {
+                TempData["SuccessMessage"] = "Registration successful. Check your email to confirm your address.";
+            }
+            else
+            {
+                TempData["WarningMessage"] = "Your account was created, but the confirmation email could not be sent. Request a new link below.";
+            }
+
+            return RedirectToAction(nameof(Login));
         }
 
         //Verify----------------------------------------------------------
@@ -123,58 +153,66 @@ namespace MyCRM.Controllers
                 return View(model);
 
             var user = await _userManager.FindByEmailAsync(model.Email);
-            if (user == null)
+            if (user is { EmailConfirmed: false } && !await TrySendConfirmationEmailAsync(user))
             {
-                TempData["ErrorMessage"] = "No account found with that email.";
-                return RedirectToAction("VerifyEmail");
+                ModelState.AddModelError(string.Empty, "The confirmation email could not be sent. Please try again later.");
+                return View(model);
             }
 
-            await TrySendConfirmationEmailAsync(user, "Please confirm your account by");
-
-            TempData["SuccessMessage"] = "Confirmation email sent. Please check your inbox.";
-            return RedirectToAction("VerifyEmail");
+            TempData["SuccessMessage"] = "If the address still needs confirmation, check your inbox for a link.";
+            return RedirectToAction(nameof(VerifyEmail));
         }
 
         [HttpGet]
-        public async Task<IActionResult> ConfirmEmail(string userId, string token)
+        public async Task<IActionResult> ConfirmEmail(string? userId, string? token)
         {
-            if (userId == null || token == null)
+            if (!string.IsNullOrEmpty(userId) && !string.IsNullOrEmpty(token))
             {
-                return RedirectToAction("Index", "Home");
+                var user = await _userManager.FindByIdAsync(userId);
+                if (user != null)
+                {
+                    var result = await _userManager.ConfirmEmailAsync(user, WebUtility.UrlDecode(token));
+                    if (result.Succeeded)
+                    {
+                        TempData["SuccessMessage"] = "Your email address has been confirmed.";
+                        return RedirectToAction(nameof(Login));
+                    }
+                }
             }
 
-            var user = await _userManager.FindByIdAsync(userId);
-            if (user == null)
-            {
-                return NotFound($"Unable to load user with ID '{userId}'.");
-            }
-
-            var decodedToken = WebUtility.UrlDecode(token);
-            var result = await _userManager.ConfirmEmailAsync(user, decodedToken);
-            if (result.Succeeded)
-            {
-                TempData["SuccessMessage"] = "Thank you for confirming your email. You can now log in.";
-                return RedirectToAction("Login");
-            }
-
-            TempData["ErrorMessage"] = "Error confirming your email.";
-            return RedirectToAction("Login");
+            TempData["WarningMessage"] = "This confirmation link is invalid or has expired. Request a new link below.";
+            return RedirectToAction(nameof(VerifyEmail));
         }
 
-        private async Task TrySendConfirmationEmailAsync(Users user, string introduction)
+        private async Task<bool> TrySendConfirmationEmailAsync(Users user)
         {
-            var token = await _userManager.GenerateEmailConfirmationTokenAsync(user);
-            var encodedToken = WebUtility.UrlEncode(token);
-            var callbackUrl = Url.Action("ConfirmEmail", "Account", new { userId = user.Id, token = encodedToken }, protocol: Request.Scheme);
-            var body = $"Hello {user.FullName},<br/><br/>{introduction} <a href=\"{callbackUrl}\">clicking here</a>.<br/><br/>Regards,<br/>MyCRM";
-
             try
             {
-                await _emailSender.SendEmailAsync(user.Email, "Confirm your MyCRM account", body);
+                if (!Uri.TryCreate(_configuration["App:PublicUrl"], UriKind.Absolute, out var publicUrl)
+                    || publicUrl.Scheme is not ("http" or "https"))
+                {
+                    throw new InvalidOperationException("App:PublicUrl must be an absolute HTTP or HTTPS URL.");
+                }
+
+                var email = user.Email ?? throw new InvalidOperationException("The account has no email address.");
+                var token = await _userManager.GenerateEmailConfirmationTokenAsync(user);
+                var callbackUrl = Url.Action(nameof(ConfirmEmail), "Account",
+                    new { userId = user.Id, token = WebUtility.UrlEncode(token) },
+                    protocol: publicUrl.Scheme, host: publicUrl.Authority)
+                    ?? throw new InvalidOperationException("Could not generate the email confirmation URL.");
+
+                var name = WebUtility.HtmlEncode(user.FullName);
+                var link = WebUtility.HtmlEncode(callbackUrl);
+                var body = $"Hello {name},<br/><br/>Thank you for registering with MyCRM. " +
+                    $"<a href=\"{link}\">Confirm your email address</a>.<br/><br/>Regards,<br/>MyCRM";
+
+                await _emailSender.SendEmailAsync(email, "Confirm your MyCRM account", body);
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
-                // Email delivery should not block account confirmation.
+                _logger.LogError(ex, "Unable to send a confirmation email for user {UserId}.", user.Id);
+                return false;
             }
         }
     }
